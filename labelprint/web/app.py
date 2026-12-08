@@ -62,6 +62,13 @@ def _form_values() -> tuple[str, dict[str, str]]:
         if key.startswith("var_"):
             values[key[4:]] = (value or "").strip()
 
+    # A design change previews before the new fields are in the form.
+    # Use each variable's default until the field itself is submitted.
+    if template:
+        for var in get_input_variables(template):
+            if var.name not in values and (var.default or "").strip():
+                values[var.name] = var.default.strip()
+
     return template, values
 
 
@@ -89,6 +96,25 @@ def _design_name_from_request(name: str) -> str:
     if not cleaned:
         raise ValueError("Design name is required.")
     return cleaned
+
+
+def _rename_away_previous(previous_name: object, saved_name: str) -> str | None:
+    """Drop the old file after a design is saved under a new name."""
+    if not isinstance(previous_name, str) or not previous_name.strip():
+        return None
+    try:
+        previous = _design_name_from_request(previous_name)
+    except ValueError:
+        return None
+    if previous == saved_name:
+        return None
+
+    designs_root = DEFAULT_DESIGNS_DIR.resolve()
+    old_path = (DEFAULT_DESIGNS_DIR / f"{previous}.json").resolve()
+    if old_path.parent != designs_root or not old_path.is_file():
+        return None
+    old_path.unlink()
+    return previous
 
 
 def create_app() -> Flask:
@@ -157,11 +183,7 @@ def create_app() -> Flask:
 
     @app.get("/designer")
     def designer():
-        designs = list_designs(DEFAULT_DESIGNS_DIR)
-        return render_template(
-            "designer.html",
-            designs=designs,
-        )
+        return render_template("designer.html")
 
     @app.get("/designer/api/designs")
     def designer_list():
@@ -201,7 +223,27 @@ def create_app() -> Flask:
             design.name = payload.get("name") or safe_name
             DEFAULT_DESIGNS_DIR.mkdir(parents=True, exist_ok=True)
             save_design(design, DEFAULT_DESIGNS_DIR / f"{safe_name}.json")
-        except (TypeError, ValueError, KeyError) as exc:
+            renamed_from = _rename_away_previous(payload.get("previous_name"), safe_name)
+        except (TypeError, ValueError, KeyError, OSError) as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        return jsonify({"ok": True, "name": safe_name, "renamed_from": renamed_from})
+
+    @app.delete("/designer/api/designs/<name>")
+    def designer_delete(name: str):
+        try:
+            safe_name = _design_name_from_request(name)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        designs_root = DEFAULT_DESIGNS_DIR.resolve()
+        path = (DEFAULT_DESIGNS_DIR / f"{safe_name}.json").resolve()
+        if path.parent != designs_root or not path.is_file():
+            return jsonify({"error": f"Design not found: {safe_name}"}), 404
+
+        try:
+            path.unlink()
+        except OSError as exc:
             return jsonify({"error": str(exc)}), 400
 
         return jsonify({"ok": True, "name": safe_name})

@@ -25,10 +25,23 @@
   let selectedId = null;
   let previewTimer = null;
   let previewRequest = 0;
+  let designNames = [];
+  let openedName = null;
+  let cleanSnapshot = null;
+  let menuBusy = false;
+  let moveMode = false;
+  let drag = null;
+  let snapGuides = { x: null, y: null, xActive: false, yActive: false };
+  let moveHistory = [];
+  let nudgeUndo = null;
 
   const els = {
+    designMenu: document.getElementById("design-menu"),
+    closeDesigns: document.getElementById("btn-close-designs"),
+    designList: document.getElementById("design-list"),
+    designListEmpty: document.getElementById("design-list-empty"),
+    menuStatus: document.getElementById("menu-status"),
     designName: document.getElementById("design-name"),
-    designSelect: document.getElementById("design-select"),
     saveStatus: document.getElementById("save-status"),
     labelWidth: document.getElementById("label-width"),
     labelHeight: document.getElementById("label-height"),
@@ -37,6 +50,8 @@
     previewStatus: document.getElementById("preview-status"),
     overlay: document.getElementById("overlay"),
     canvasWrap: document.getElementById("canvas-wrap"),
+    btnMove: document.getElementById("btn-move"),
+    moveHint: document.getElementById("move-hint"),
     noSelection: document.getElementById("no-selection"),
     propertiesForm: document.getElementById("properties-form"),
     variablesList: document.getElementById("variables-list"),
@@ -69,7 +84,7 @@
     propFill: document.getElementById("prop-fill"),
   };
 
-  function defaultDesign() {
+  function blankDesign() {
     return {
       name: "Untitled",
       version: 1,
@@ -83,52 +98,49 @@
         dpi: 203,
         page_direction: "Portrait",
       },
-      variables: [
-        { name: "evse_id", label: "EVSE-ID", default: "DE*CIQ*ABC*1", computed: "" },
-        { name: "qr_base_url", label: "QR base URL", default: "https://qr.chargeIQ.de/", computed: "" },
-        { name: "qr_url", label: "QR URL", default: "", computed: "{qr_base_url}/{evse_id}" },
-      ],
-      elements: [
-        {
-          id: "text_evse_label",
-          type: "text",
-          x_mm: 3,
-          y_mm: 3,
-          width_mm: 40,
-          height_mm: 5,
-          anchor: "top-left",
-          content: "EVSE-ID:",
-          variable: "",
-          font_size_pt: 9,
-          alignment: "left",
-          bold: false,
-        },
-        {
-          id: "text_evse_value",
-          type: "dynamic_text",
-          x_mm: 3,
-          y_mm: 9,
-          width_mm: 40,
-          height_mm: 6,
-          anchor: "top-left",
-          variable: "evse_id",
-          font_size_pt: 10,
-          alignment: "left",
-          bold: true,
-        },
-        {
-          id: "qr_main",
-          type: "qr",
-          x_mm: 55,
-          y_mm: 10,
-          width_mm: 18,
-          height_mm: 18,
-          anchor: "top-left",
-          variable: "qr_url",
-          content: "",
-        },
-      ],
+      variables: [],
+      elements: [],
     };
+  }
+
+  function sanitizeDesignName(raw) {
+    return String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  }
+
+  function uniqueDesignName(base, taken) {
+    const cleaned = sanitizeDesignName(base) || "Untitled";
+    if (!taken.has(cleaned)) {
+      return cleaned;
+    }
+    let index = 2;
+    while (taken.has(`${cleaned}_${index}`)) {
+      index += 1;
+    }
+    return `${cleaned}_${index}`;
+  }
+
+  function designSnapshot() {
+    syncSetupFromInputs();
+    syncVariablesFromCards();
+    return JSON.stringify(design);
+  }
+
+  function markClean() {
+    cleanSnapshot = designSnapshot();
+  }
+
+  function isDirty() {
+    if (!design || cleanSnapshot === null) {
+      return false;
+    }
+    return designSnapshot() !== cleanSnapshot;
+  }
+
+  function confirmReplaceDesign() {
+    if (!isDirty()) {
+      return true;
+    }
+    return window.confirm("This design has unsaved changes. Leave without saving?");
   }
 
   function normalizeElement(el) {
@@ -531,44 +543,439 @@
     };
   }
 
+  function roundMm(value) {
+    return Math.round((value + Number.EPSILON) * 100) / 100;
+  }
+
+  function placeElementTopLeft(el, x, y) {
+    const anchor = el.anchor || "top-left";
+    const [ox, oy] = ANCHOR_OFFSETS[anchor] || [0, 0];
+    el.x_mm = roundMm(x - ox * el.width_mm);
+    el.y_mm = roundMm(y - oy * el.height_mm);
+  }
+
+  function labelScale() {
+    const img = els.previewImage;
+    const labelW = design.setup.label_width_mm;
+    const labelH = design.setup.label_length_mm;
+    return {
+      labelW,
+      labelH,
+      scaleX: img.clientWidth / labelW,
+      scaleY: img.clientHeight / labelH,
+      widthPx: img.clientWidth,
+      heightPx: img.clientHeight,
+    };
+  }
+
+  function dedupeMm(values) {
+    const sorted = values.filter((value) => Number.isFinite(value)).sort((a, b) => a - b);
+    const out = [];
+    sorted.forEach((value) => {
+      if (!out.length || Math.abs(value - out[out.length - 1]) > 0.05) {
+        out.push(value);
+      }
+    });
+    return out;
+  }
+
+  function snapTargets(movingId) {
+    const labelW = design.setup.label_width_mm;
+    const labelH = design.setup.label_length_mm;
+    const xs = [0, labelW / 2, labelW];
+    const ys = [0, labelH / 2, labelH];
+    design.elements.forEach((other) => {
+      if (other.id === movingId) {
+        return;
+      }
+      const topLeft = bboxTopLeft(other);
+      xs.push(topLeft.x, topLeft.x + other.width_mm / 2, topLeft.x + other.width_mm);
+      ys.push(topLeft.y, topLeft.y + other.height_mm / 2, topLeft.y + other.height_mm);
+    });
+    return { xs: dedupeMm(xs), ys: dedupeMm(ys) };
+  }
+
+  function nearestOnAxis(edges, targets, maxDist) {
+    let best = null;
+    edges.forEach((edge) => {
+      targets.forEach((target) => {
+        const delta = target - edge;
+        const dist = Math.abs(delta);
+        if (dist <= maxDist && (!best || dist < best.dist)) {
+          best = { delta, target, dist };
+        }
+      });
+    });
+    return best;
+  }
+
+  function snapTopLeft(el, x, y) {
+    const scale = labelScale();
+    const snapX = 8 / scale.scaleX;
+    const snapY = 8 / scale.scaleY;
+    const showX = 14 / scale.scaleX;
+    const showY = 14 / scale.scaleY;
+    const targets = snapTargets(el.id);
+    const xHit = nearestOnAxis([x, x + el.width_mm / 2, x + el.width_mm], targets.xs, showX);
+    const yHit = nearestOnAxis([y, y + el.height_mm / 2, y + el.height_mm], targets.ys, showY);
+    const xSnap = !!(xHit && xHit.dist <= snapX);
+    const ySnap = !!(yHit && yHit.dist <= snapY);
+    return {
+      x: x + (xSnap ? xHit.delta : 0),
+      y: y + (ySnap ? yHit.delta : 0),
+      guideX: xHit ? xHit.target : null,
+      guideY: yHit ? yHit.target : null,
+      xActive: xSnap,
+      yActive: ySnap,
+    };
+  }
+
+  function syncPositionInputs(el) {
+    els.propX.value = el.x_mm;
+    els.propY.value = el.y_mm;
+  }
+
+  function updateMoveHint() {
+    if (!els.moveHint) {
+      return;
+    }
+    if (!moveMode) {
+      els.moveHint.textContent = "Move: select a field, then drag or use arrow keys.";
+      return;
+    }
+    els.moveHint.textContent = selectedId
+      ? "Drag or use arrow keys (Shift: 0.1 mm). Hold Shift while dragging to skip snap. ⌘Z undoes."
+      : "Click a field to select it, then drag or use arrow keys. ⌘Z undoes.";
+  }
+
+  function setMoveMode(on) {
+    const next = !!on && !!design;
+    if (!next) {
+      endDrag(false);
+      snapGuides = { x: null, y: null, xActive: false, yActive: false };
+    }
+    moveMode = next;
+    els.btnMove.classList.toggle("is-active", moveMode);
+    els.btnMove.setAttribute("aria-pressed", moveMode ? "true" : "false");
+    els.overlay.classList.toggle("move-mode", moveMode);
+    updateMoveHint();
+    if (design) {
+      renderOverlay();
+    }
+  }
+
+  function isFieldEditor(target) {
+    const tag = target && target.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!(target && target.isContentEditable);
+  }
+
+  function pushMoveUndo(entry) {
+    const last = moveHistory[moveHistory.length - 1];
+    if (last && last.id === entry.id && last.x_mm === entry.x_mm && last.y_mm === entry.y_mm) {
+      return;
+    }
+    moveHistory.push(entry);
+    if (moveHistory.length > 40) {
+      moveHistory.shift();
+    }
+  }
+
+  function commitNudgeUndo() {
+    if (!nudgeUndo) {
+      return;
+    }
+    clearTimeout(nudgeUndo.timer);
+    const entry = nudgeUndo;
+    nudgeUndo = null;
+    const el = design && getElement(entry.id);
+    if (el && (el.x_mm !== entry.x_mm || el.y_mm !== entry.y_mm)) {
+      pushMoveUndo({ id: entry.id, x_mm: entry.x_mm, y_mm: entry.y_mm });
+    }
+  }
+
+  function noteNudgeUndo(el) {
+    if (!nudgeUndo || nudgeUndo.id !== el.id) {
+      commitNudgeUndo();
+      nudgeUndo = { id: el.id, x_mm: el.x_mm, y_mm: el.y_mm, timer: null };
+    }
+    clearTimeout(nudgeUndo.timer);
+    nudgeUndo.timer = setTimeout(commitNudgeUndo, 500);
+  }
+
+  function clearMoveHistory() {
+    if (nudgeUndo) {
+      clearTimeout(nudgeUndo.timer);
+    }
+    nudgeUndo = null;
+    moveHistory = [];
+  }
+
+  function restoreMove(entry) {
+    const el = getElement(entry.id);
+    if (!el) {
+      return false;
+    }
+    el.x_mm = entry.x_mm;
+    el.y_mm = entry.y_mm;
+    selectElement(el.id);
+    schedulePreview();
+    return true;
+  }
+
+  function undoMove(event) {
+    if (event.key.toLowerCase() !== "z" || event.shiftKey || event.altKey) {
+      return false;
+    }
+    if (!(event.metaKey || event.ctrlKey)) {
+      return false;
+    }
+    if (!design || !els.designMenu.hidden || drag || isFieldEditor(event.target)) {
+      return false;
+    }
+    if (nudgeUndo) {
+      const entry = { id: nudgeUndo.id, x_mm: nudgeUndo.x_mm, y_mm: nudgeUndo.y_mm };
+      clearTimeout(nudgeUndo.timer);
+      nudgeUndo = null;
+      event.preventDefault();
+      restoreMove(entry);
+      return true;
+    }
+    while (moveHistory.length) {
+      const entry = moveHistory.pop();
+      event.preventDefault();
+      if (restoreMove(entry)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function beginDrag(el, event) {
+    commitNudgeUndo();
+    const topLeft = bboxTopLeft(el);
+    drag = {
+      id: el.id,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: topLeft.x,
+      originY: topLeft.y,
+      originXMM: el.x_mm,
+      originYMM: el.y_mm,
+      moved: false,
+    };
+    document.addEventListener("pointermove", onDragMove);
+    document.addEventListener("pointerup", onDragEnd);
+    document.addEventListener("pointercancel", onDragEnd);
+  }
+
+  function onDragMove(event) {
+    if (!drag || event.pointerId !== drag.pointerId) {
+      return;
+    }
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) < 3) {
+      return;
+    }
+    const el = getElement(drag.id);
+    const img = els.previewImage;
+    if (!el || !img.clientWidth || !img.clientHeight) {
+      return;
+    }
+    drag.moved = true;
+    els.canvasWrap.classList.add("is-moving");
+    document.body.classList.add("is-field-moving");
+    const scale = labelScale();
+    let x = drag.originX + dx / scale.scaleX;
+    let y = drag.originY + dy / scale.scaleY;
+    if (event.shiftKey) {
+      snapGuides = { x: null, y: null, xActive: false, yActive: false };
+    } else {
+      const snapped = snapTopLeft(el, x, y);
+      x = snapped.x;
+      y = snapped.y;
+      snapGuides = {
+        x: snapped.guideX,
+        y: snapped.guideY,
+        xActive: snapped.xActive,
+        yActive: snapped.yActive,
+      };
+    }
+    placeElementTopLeft(el, x, y);
+    syncPositionInputs(el);
+    renderOverlay();
+    schedulePreview();
+  }
+
+  function endDrag(refresh) {
+    const finished = drag;
+    const moved = !!(finished && finished.moved);
+    drag = null;
+    document.removeEventListener("pointermove", onDragMove);
+    document.removeEventListener("pointerup", onDragEnd);
+    document.removeEventListener("pointercancel", onDragEnd);
+    if (els.canvasWrap) {
+      els.canvasWrap.classList.remove("is-moving");
+    }
+    document.body.classList.remove("is-field-moving");
+    snapGuides = { x: null, y: null, xActive: false, yActive: false };
+    if (!moved || !design || !finished) {
+      return;
+    }
+    const el = getElement(finished.id);
+    if (el && (el.x_mm !== finished.originXMM || el.y_mm !== finished.originYMM)) {
+      pushMoveUndo({ id: finished.id, x_mm: finished.originXMM, y_mm: finished.originYMM });
+    }
+    renderOverlay();
+    if (refresh === false) {
+      schedulePreview();
+    } else {
+      updatePreview();
+    }
+  }
+
+  function onDragEnd(event) {
+    if (drag && event.pointerId !== drag.pointerId) {
+      return;
+    }
+    endDrag(true);
+  }
+
+  function nudgeSelected(event) {
+    const dirs = {
+      ArrowLeft: [-1, 0],
+      ArrowRight: [1, 0],
+      ArrowUp: [0, -1],
+      ArrowDown: [0, 1],
+    };
+    const dir = dirs[event.key];
+    if (!dir || !moveMode || !design || !selectedId || drag) {
+      return;
+    }
+    if (!els.designMenu.hidden) {
+      return;
+    }
+    if (isFieldEditor(event.target)) {
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey) {
+      return;
+    }
+    const el = selectedElement();
+    if (!el) {
+      return;
+    }
+    event.preventDefault();
+    noteNudgeUndo(el);
+    const step = event.shiftKey ? 0.1 : 0.5;
+    const topLeft = bboxTopLeft(el);
+    placeElementTopLeft(el, topLeft.x + dir[0] * step, topLeft.y + dir[1] * step);
+    syncPositionInputs(el);
+    renderOverlay();
+    schedulePreview();
+  }
+
+  function releaseFieldFocus() {
+    const active = document.activeElement;
+    if (!active) {
+      return;
+    }
+    const tag = active.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      active.blur();
+    }
+  }
+
+  function onOverlayPointerDown(event, el) {
+    if (event.button !== 0 || drag) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    releaseFieldFocus();
+    if (!moveMode || el.id !== selectedId) {
+      selectElement(el.id);
+      return;
+    }
+    beginDrag(el, event);
+  }
+
+  function addConstructionLine(axis, mm, scale, active, near) {
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+    if (axis === "x") {
+      const px = mm * scale.scaleX;
+      line.setAttribute("x1", px);
+      line.setAttribute("x2", px);
+      line.setAttribute("y1", 0);
+      line.setAttribute("y2", scale.heightPx);
+    } else {
+      const py = mm * scale.scaleY;
+      line.setAttribute("y1", py);
+      line.setAttribute("y2", py);
+      line.setAttribute("x1", 0);
+      line.setAttribute("x2", scale.widthPx);
+    }
+    line.classList.add("construction-line");
+    if (active) {
+      line.classList.add("construction-snap");
+    } else if (near) {
+      line.classList.add("construction-near");
+    }
+    els.overlay.appendChild(line);
+  }
+
+  function renderConstructionLines(scale) {
+    if (!moveMode) {
+      return;
+    }
+    const midX = scale.labelW / 2;
+    const midY = scale.labelH / 2;
+    const xIsCenter = snapGuides.x != null && Math.abs(snapGuides.x - midX) < 0.05;
+    const yIsCenter = snapGuides.y != null && Math.abs(snapGuides.y - midY) < 0.05;
+    addConstructionLine("x", midX, scale, xIsCenter && snapGuides.xActive, xIsCenter && !snapGuides.xActive);
+    addConstructionLine("y", midY, scale, yIsCenter && snapGuides.yActive, yIsCenter && !snapGuides.yActive);
+    if (snapGuides.x != null && !xIsCenter) {
+      addConstructionLine("x", snapGuides.x, scale, snapGuides.xActive, !snapGuides.xActive);
+    }
+    if (snapGuides.y != null && !yIsCenter) {
+      addConstructionLine("y", snapGuides.y, scale, snapGuides.yActive, !snapGuides.yActive);
+    }
+  }
+
   function renderOverlay() {
     const img = els.previewImage;
-    if (!img.complete || !img.naturalWidth) {
+    if (!design || !img.complete || !img.naturalWidth) {
       return;
     }
 
-    const labelW = design.setup.label_width_mm;
-    const labelH = design.setup.label_length_mm;
-    const scaleX = img.clientWidth / labelW;
-    const scaleY = img.clientHeight / labelH;
-
-    els.overlay.setAttribute("width", img.clientWidth);
-    els.overlay.setAttribute("height", img.clientHeight);
-    els.overlay.setAttribute("viewBox", `0 0 ${img.clientWidth} ${img.clientHeight}`);
-    els.overlay.style.width = `${img.clientWidth}px`;
-    els.overlay.style.height = `${img.clientHeight}px`;
+    const scale = labelScale();
+    els.overlay.setAttribute("width", scale.widthPx);
+    els.overlay.setAttribute("height", scale.heightPx);
+    els.overlay.setAttribute("viewBox", `0 0 ${scale.widthPx} ${scale.heightPx}`);
+    els.overlay.style.width = `${scale.widthPx}px`;
+    els.overlay.style.height = `${scale.heightPx}px`;
+    els.overlay.classList.toggle("move-mode", moveMode);
 
     els.overlay.innerHTML = "";
+    renderConstructionLines(scale);
     design.elements.forEach((el) => {
       const topLeft = bboxTopLeft(el);
       const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-      rect.setAttribute("x", topLeft.x * scaleX);
-      rect.setAttribute("y", topLeft.y * scaleY);
-      rect.setAttribute("width", el.width_mm * scaleX);
-      rect.setAttribute("height", el.height_mm * scaleY);
+      rect.setAttribute("x", topLeft.x * scale.scaleX);
+      rect.setAttribute("y", topLeft.y * scale.scaleY);
+      rect.setAttribute("width", el.width_mm * scale.scaleX);
+      rect.setAttribute("height", el.height_mm * scale.scaleY);
       rect.classList.add("overlay-rect");
       if (el.id === selectedId) {
         rect.classList.add("selected");
       }
       rect.dataset.id = el.id;
-      rect.addEventListener("click", (event) => {
-        event.stopPropagation();
-        selectElement(el.id);
-      });
+      rect.addEventListener("pointerdown", (event) => onOverlayPointerDown(event, el));
 
       const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
-      label.setAttribute("x", topLeft.x * scaleX + 4);
-      label.setAttribute("y", topLeft.y * scaleY + 12);
+      label.setAttribute("x", topLeft.x * scale.scaleX + 4);
+      label.setAttribute("y", topLeft.y * scale.scaleY + 12);
       label.classList.add("overlay-label");
       label.textContent = typeLabel(el.type);
 
@@ -581,6 +988,7 @@
     selectedId = id;
     renderElementList();
     renderProperties();
+    updateMoveHint();
     renderOverlay();
   }
 
@@ -590,8 +998,10 @@
   }
 
   function applyPropertiesFromForm() {
+    syncSetupFromInputs();
     const el = selectedElement();
     if (!el) {
+      schedulePreview();
       return;
     }
 
@@ -725,90 +1135,294 @@
     }
   }
 
-  function schedulePreview() {
+  function schedulePreview(delay = 300) {
     clearTimeout(previewTimer);
-    previewTimer = setTimeout(updatePreview, 300);
+    previewTimer = setTimeout(updatePreview, delay);
+  }
+
+  function rememberSavedName(previous, saved) {
+    designNames = designNames.filter((item) => item !== previous && item !== saved);
+    designNames.push(saved);
+    designNames.sort((a, b) => a.localeCompare(b));
+  }
+
+  function openDesignDialog() {
+    els.closeDesigns.hidden = !design;
+    els.designMenu.hidden = false;
+    refreshDesignList();
+  }
+
+  function closeDesignDialog() {
+    if (!design) {
+      return;
+    }
+    els.designMenu.hidden = true;
+  }
+
+  function renderDesignList() {
+    els.designList.innerHTML = "";
+    els.designListEmpty.hidden = designNames.length > 0;
+    designNames.forEach((name) => {
+      const li = document.createElement("li");
+      li.className = "design-row";
+
+      const title = document.createElement("span");
+      title.className = "design-row-name";
+      title.textContent = name;
+
+      const actions = document.createElement("div");
+      actions.className = "design-row-actions";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn btn-primary btn-sm";
+      editBtn.dataset.action = "edit";
+      editBtn.dataset.name = name;
+      editBtn.textContent = "Edit";
+
+      const duplicateBtn = document.createElement("button");
+      duplicateBtn.type = "button";
+      duplicateBtn.className = "btn btn-secondary btn-sm";
+      duplicateBtn.dataset.action = "duplicate";
+      duplicateBtn.dataset.name = name;
+      duplicateBtn.textContent = "Duplicate";
+
+      const deleteBtn = document.createElement("button");
+      deleteBtn.type = "button";
+      deleteBtn.className = "design-delete";
+      deleteBtn.dataset.action = "delete";
+      deleteBtn.dataset.name = name;
+      deleteBtn.title = `Delete ${name}`;
+      deleteBtn.setAttribute("aria-label", `Delete ${name}`);
+      deleteBtn.textContent = "×";
+
+      actions.append(editBtn, duplicateBtn, deleteBtn);
+      li.append(title, actions);
+      els.designList.appendChild(li);
+    });
+  }
+
+  async function refreshDesignList() {
+    els.menuStatus.textContent = "Loading designs…";
+    try {
+      const resp = await fetch("/designer/api/designs");
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || "Could not load designs.");
+      }
+      designNames = data.map((item) => item.name);
+      renderDesignList();
+      els.menuStatus.textContent = "";
+    } catch (err) {
+      els.menuStatus.textContent = err.message || "Could not load designs.";
+    }
+  }
+
+  function enterEditor(nextDesign, opened, status) {
+    endDrag(false);
+    clearMoveHistory();
+    snapGuides = { x: null, y: null, xActive: false, yActive: false };
+    design = normalizeDesign(nextDesign);
+    previewValuesCache = {};
+    selectedId = design.elements[0]?.id || null;
+    openedName = opened;
+    closeDesignDialog();
+    syncSetupToInputs();
+    renderElementList();
+    renderVariablesList();
+    renderPreviewValuesForm();
+    renderProperties();
+    updateMoveHint();
+    schedulePreview();
+    markClean();
+    els.saveStatus.textContent = status;
+  }
+
+  function startNewDesign() {
+    if (!confirmReplaceDesign()) {
+      return;
+    }
+    const next = blankDesign();
+    next.name = uniqueDesignName("Untitled", new Set(designNames));
+    enterEditor(next, null, "New design. Save to keep it.");
   }
 
   async function saveDesign() {
     syncSetupFromInputs();
     syncVariablesFromCards();
-    const name = els.designName.value.trim();
+    const name = sanitizeDesignName(els.designName.value);
     if (!name) {
-      els.saveStatus.textContent = "Enter a design name before saving.";
+      els.saveStatus.textContent = "Enter a design name using letters, numbers, _ or -.";
+      els.designName.focus();
       return;
     }
+    els.designName.value = name;
+    design.name = name;
 
+    if (designNames.includes(name) && name !== openedName) {
+      const replace = window.confirm(`A design named “${name}” already exists. Replace it?`);
+      if (!replace) {
+        return;
+      }
+    }
+
+    const previous = openedName;
     els.saveStatus.textContent = "Saving…";
     try {
       const resp = await fetch(`/designer/api/designs/${encodeURIComponent(name)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(design),
+        body: JSON.stringify({ ...design, previous_name: previous || "" }),
       });
       const data = await resp.json();
       if (!resp.ok) {
         throw new Error(data.error || "Save failed");
       }
 
-      if (!Array.from(els.designSelect.options).some((opt) => opt.value === name)) {
-        const option = document.createElement("option");
-        option.value = name;
-        option.textContent = name;
-        els.designSelect.appendChild(option);
-      }
-      els.designSelect.value = name;
-      els.saveStatus.textContent = "Saved.";
+      openedName = data.name || name;
+      design.name = openedName;
+      els.designName.value = openedName;
+      rememberSavedName(previous, openedName);
+      markClean();
+      els.saveStatus.textContent = previous && previous !== openedName
+        ? `Renamed to ${openedName}.`
+        : "Saved.";
     } catch (err) {
       els.saveStatus.textContent = err.message || "Save failed";
     }
   }
 
   async function loadDesign(name) {
-    if (!name) {
+    if (!name || !confirmReplaceDesign()) {
       return;
     }
-    els.saveStatus.textContent = "Loading…";
+    els.menuStatus.textContent = `Opening ${name}…`;
     try {
       const resp = await fetch(`/designer/api/designs/${encodeURIComponent(name)}`);
       const data = await resp.json();
       if (!resp.ok) {
         throw new Error(data.error || "Load failed");
       }
-      design = normalizeDesign(data);
-      previewValuesCache = {};
-      selectedId = design.elements[0]?.id || null;
-      syncSetupToInputs();
-      renderElementList();
-      renderVariablesList();
-      renderPreviewValuesForm();
-      renderProperties();
-      schedulePreview();
-      els.saveStatus.textContent = `Loaded ${name}.`;
+      els.menuStatus.textContent = "";
+      enterEditor(data, name, `Editing ${name}.`);
     } catch (err) {
-      els.saveStatus.textContent = err.message || "Load failed";
+      els.menuStatus.textContent = err.message || "Load failed";
+    }
+  }
+
+  async function duplicateDesign(name) {
+    if (menuBusy || !confirmReplaceDesign()) {
+      return;
+    }
+    menuBusy = true;
+    els.menuStatus.textContent = `Duplicating ${name}…`;
+    try {
+      const resp = await fetch(`/designer/api/designs/${encodeURIComponent(name)}`);
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || "Could not duplicate design.");
+      }
+      const copyName = uniqueDesignName(`${sanitizeDesignName(name)}_copy`, new Set(designNames));
+      const copy = normalizeDesign(data);
+      copy.name = copyName;
+      const saveResp = await fetch(`/designer/api/designs/${encodeURIComponent(copyName)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(copy),
+      });
+      const saved = await saveResp.json();
+      if (!saveResp.ok) {
+        throw new Error(saved.error || "Could not duplicate design.");
+      }
+      const savedName = saved.name || copyName;
+      rememberSavedName(null, savedName);
+      els.menuStatus.textContent = "";
+      enterEditor(copy, savedName, `Duplicated as ${savedName}.`);
+    } catch (err) {
+      els.menuStatus.textContent = err.message || "Could not duplicate design.";
+    } finally {
+      menuBusy = false;
+    }
+  }
+
+  async function deleteDesign(name) {
+    if (menuBusy) {
+      return;
+    }
+    const remove = window.confirm(`Delete “${name}”? This cannot be undone.`);
+    if (!remove) {
+      return;
+    }
+    menuBusy = true;
+    els.menuStatus.textContent = `Deleting ${name}…`;
+    try {
+      const resp = await fetch(`/designer/api/designs/${encodeURIComponent(name)}`, {
+        method: "DELETE",
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || "Could not delete design.");
+      }
+      designNames = designNames.filter((item) => item !== name);
+      if (openedName === name) {
+        openedName = null;
+        cleanSnapshot = "";
+        els.saveStatus.textContent = `Deleted ${name}. Save to keep this copy.`;
+      }
+      renderDesignList();
+      els.menuStatus.textContent = `Deleted ${name}.`;
+    } catch (err) {
+      els.menuStatus.textContent = err.message || "Could not delete design.";
+    } finally {
+      menuBusy = false;
     }
   }
 
   function bindEvents() {
-    document.getElementById("btn-new").addEventListener("click", () => {
-      design = defaultDesign();
-      previewValuesCache = {};
-      selectedId = design.elements[0]?.id || null;
-      els.designSelect.value = "";
-      syncSetupToInputs();
-      renderElementList();
-      renderVariablesList();
-      renderPreviewValuesForm();
-      renderProperties();
-      schedulePreview();
-      els.saveStatus.textContent = "New design.";
-    });
-
+    document.getElementById("btn-new-design").addEventListener("click", startNewDesign);
+    document.getElementById("btn-designs").addEventListener("click", openDesignDialog);
     document.getElementById("btn-save").addEventListener("click", saveDesign);
-    els.designSelect.addEventListener("change", () => {
-      if (els.designSelect.value) {
-        loadDesign(els.designSelect.value);
+    els.designMenu.addEventListener("click", (event) => {
+      if (event.target.closest("[data-close-dialog]")) {
+        closeDesignDialog();
+      }
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        if (!els.designMenu.hidden) {
+          closeDesignDialog();
+          return;
+        }
+        if (moveMode) {
+          setMoveMode(false);
+        }
+        return;
+      }
+      if (undoMove(event)) {
+        return;
+      }
+      nudgeSelected(event);
+    });
+    if (els.btnMove) {
+      els.btnMove.addEventListener("click", () => {
+        if (!design) {
+          return;
+        }
+        setMoveMode(!moveMode);
+      });
+    }
+    els.designList.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-action]");
+      if (!button || menuBusy) {
+        return;
+      }
+      const name = button.dataset.name;
+      if (button.dataset.action === "edit") {
+        loadDesign(name);
+      } else if (button.dataset.action === "duplicate") {
+        duplicateDesign(name);
+      } else if (button.dataset.action === "delete") {
+        deleteDesign(name);
       }
     });
     document.getElementById("btn-add-variable").addEventListener("click", (event) => {
@@ -879,16 +1493,8 @@
   }
 
   function init() {
-    design = defaultDesign();
-    previewValuesCache = {};
-    selectedId = design.elements[0]?.id || null;
-    syncSetupToInputs();
-    renderElementList();
-    renderVariablesList();
-    renderPreviewValuesForm();
-    renderProperties();
     bindEvents();
-    schedulePreview();
+    openDesignDialog();
   }
 
   if (document.readyState === "loading") {

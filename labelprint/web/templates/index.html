@@ -16,7 +16,7 @@
 <main class="card">
   <form id="label-form"
         hx-post="{{ url_for('preview') }}"
-        hx-trigger="change from:select, input changed delay:500ms from:#variables-pane, change from:#variables-pane"
+        hx-trigger="input changed delay:500ms from:#variables-pane, change from:#variables-pane, refresh-preview"
         hx-target="#preview-pane"
         hx-indicator="#preview-loading">
 
@@ -31,7 +31,7 @@
                   hx-target="#variables-pane"
                   hx-trigger="change"
                   hx-include="this"
-                  hx-on::after-request="htmx.trigger('#label-form', 'input')">
+                  hx-on::after-request="htmx.trigger('#label-form', 'refresh-preview')">
             {% for t in templates %}
             <option value="{{ t.name }}" {% if t.name == default_template %}selected{% endif %}>{{ t.name }}</option>
             {% endfor %}

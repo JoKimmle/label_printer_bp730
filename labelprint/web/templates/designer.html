@@ -11,7 +11,7 @@
 <header class="header header-with-nav">
   <div>
     <h1>Label Designer <span class="app-version">v{{ app_version }}</span></h1>
-    <p class="subtitle">Create JSON label designs with text, QR codes, images, and boxes.</p>
+    <p class="subtitle">Edit a saved design, duplicate one, or start a new label.</p>
   </div>
   <nav class="top-nav">
     {% include "partials/update_controls.html" %}
@@ -19,29 +19,39 @@
   </nav>
 </header>
 
-<div class="designer-layout">
+<div id="design-menu" class="design-dialog" role="dialog" aria-modal="true" aria-labelledby="design-dialog-title">
+  <div class="design-dialog-backdrop" data-close-dialog></div>
+  <div class="design-dialog-card">
+    <div class="design-menu-header">
+      <div>
+        <h2 id="design-dialog-title">Designs</h2>
+        <p class="hint">Edit a design, duplicate one to make a copy, or start from scratch.</p>
+      </div>
+      <div class="design-dialog-actions">
+        <button type="button" class="btn btn-secondary" id="btn-close-designs" data-close-dialog hidden>Close</button>
+        <button type="button" class="btn btn-primary" id="btn-new-design">New design</button>
+      </div>
+    </div>
+    <p id="menu-status" class="hint"></p>
+    <ul id="design-list" class="design-list"></ul>
+    <p id="design-list-empty" class="hint" hidden>No saved designs yet.</p>
+  </div>
+</div>
+
+<div class="designer-layout" id="designer-workspace">
   <aside class="designer-panel designer-panel-left">
     <section class="panel-section">
       <div class="design-section-header">
         <h2>Design</h2>
         <div class="design-actions">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-new">New</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-designs">Designs</button>
           <button type="button" class="btn btn-primary btn-sm" id="btn-save">Save</button>
         </div>
       </div>
       <div class="field">
         <label for="design-name">Name</label>
-        <input type="text" id="design-name" placeholder="my_label">
-      </div>
-      <div class="field">
-        <label for="design-select">Open saved design</label>
-        <select id="design-select" class="design-select">
-          <option value="">Choose a design…</option>
-          {% for d in designs %}
-          <option value="{{ d.name }}">{{ d.name }}</option>
-          {% endfor %}
-        </select>
-        <p class="hint">Select a saved design to load it into the editor.</p>
+        <input type="text" id="design-name" placeholder="my_label" spellcheck="false">
+        <p class="hint">Saving under a new name renames this design.</p>
       </div>
       <p id="save-status" class="hint"></p>
     </section>
@@ -90,6 +100,10 @@
 
   <main class="designer-canvas-area">
     <div class="canvas-toolbar">
+      <div class="canvas-tools">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-move" aria-pressed="false" title="Select a field, then drag it or nudge with arrow keys">Move</button>
+        <span id="move-hint" class="hint">Move: select a field, then drag or use arrow keys.</span>
+      </div>
       <span id="preview-status" class="hint">Preview</span>
     </div>
     <div class="canvas-wrap" id="canvas-wrap">
@@ -116,11 +130,11 @@
         <div class="field-row">
           <div class="field">
             <label for="prop-x">X (mm)</label>
-            <input type="number" id="prop-x" step="0.5">
+            <input type="number" id="prop-x" step="0.1">
           </div>
           <div class="field">
             <label for="prop-y">Y (mm)</label>
-            <input type="number" id="prop-y" step="0.5">
+            <input type="number" id="prop-y" step="0.1">
           </div>
         </div>
         <div class="field-row">
